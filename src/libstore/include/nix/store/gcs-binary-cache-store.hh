@@ -25,7 +25,7 @@ struct GCSBinaryCacheStoreConfig : S3CompatBinaryCacheStoreConfig
         R"(
           Maximum simultaneous requests per large NAR download or multipart upload (1 to 16).
           The default of 1 keeps ordinary streaming downloads and sequential uploads.
-          Higher values use separate HTTP/1.1 connections and buffer up to 16 MiB per
+          Higher values use separate connections and buffer up to 16 MiB per
           download request or one multipart chunk per upload request. Uploads also
           require `multipart-upload=true` and respect `multipart-upload-buffer-limit`.
         )"};

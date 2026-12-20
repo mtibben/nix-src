@@ -71,6 +71,13 @@ let
     }
   );
 
+  localhostCert = pkgs.runCommand "gcs-test-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
+    mkdir "$out"
+    openssl req -x509 -newkey ed25519 -noenc -days 36500 \
+      -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+      -keyout "$out/key.pem" -out "$out/cert.pem"
+  '';
+
   # service_account keys, plain and as an impersonation source. Built with jq
   # so the generated key doesn't require import-from-derivation.
   saCreds =
@@ -113,6 +120,24 @@ in
         wantedBy = [ "multi-user.target" ];
         serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${./gcs-mock-server.py} --port ${toString port} --token ${token} --public-bucket public-cache --denied-bucket denied-cache";
       };
+      # Record the protocol and connection on the client side of the proxy.
+      # The mock still controls which requests have to overlap.
+      services.nginx = {
+        enable = true;
+        clientMaxBodySize = "16m";
+        commonHttpConfig = ''
+          log_format transfers '$request_method $uri $server_protocol $connection $http_range $arg_partNumber';
+        '';
+        virtualHosts."localhost" = {
+          onlySSL = true;
+          http2 = true;
+          sslCertificate = "${localhostCert}/cert.pem";
+          sslCertificateKey = "${localhostCert}/key.pem";
+          extraConfig = "access_log /var/log/nginx/transfers.log transfers;";
+          locations."/".proxyPass = "http://127.0.0.1:${toString port}";
+        };
+      };
+
       # gs:// URLs always target storage.googleapis.com; redirect them to the mock.
       # Test commands get this via /etc/profile, the daemon (for builtin:fetchurl)
       # via its unit.
@@ -277,20 +302,43 @@ in
           "parallel-cache",
           **{
               "compression": "none",
-              "transfer-concurrency": "2",
+              "transfer-concurrency": "4",
               "multipart-upload-buffer-limit": str(10 * 1024 * 1024),
               "multipart-upload": "true",
               "multipart-threshold": str(5 * 1024 * 1024),
           }
       )
-      machine.succeed(f"{ENV} nix copy --to '{parallel_url}' {parallel}")
+      machine.wait_for_unit("nginx.service")
+      h2 = (
+          f"{ENV} _NIX_TEST_GCS_ENDPOINT=https://localhost XDG_CACHE_HOME=$(mktemp -d) "
+          "nix copy --http-connections 2 --option ssl-cert-file ${localhostCert}/cert.pem"
+      )
+      machine.succeed(f"{h2} --to '{parallel_url}' {parallel}")
       machine.succeed(f"nix store delete --ignore-liveness {parallel}")
       for fault, message in [("wrong_range", "invalid byte range"), ("changed_etag", "ETag changed")]:
           machine.succeed(f"curl -sf -X POST http://localhost:${toString port}/_{fault}")
           out = machine.fail(f"{ENV} nix copy --no-check-sigs --from '{parallel_url}' {parallel} 2>&1")
           assert message in out, out
-      machine.succeed(f"{ENV} nix copy --no-check-sigs --from '{parallel_url}' {parallel}")
+      machine.succeed(f"{h2} --no-check-sigs --from '{parallel_url}' {parallel}")
       machine.succeed(f"cmp /tmp/parallel {parallel}")
+
+      # The narinfo and first range are sequential. The mock holds part 1
+      # until part 2 arrives, and the second range until the third arrives.
+      log = machine.succeed("cat /var/log/nginx/transfers.log")
+      ranges, parts, narinfos = {}, {}, []
+      for line in log.splitlines():
+          method, uri, protocol, conn, byte_range, part = line.split()
+          assert protocol == "HTTP/2.0", line
+          if method == "GET" and uri.endswith(".narinfo"):
+              narinfos.append(conn)
+          if byte_range != "-":
+              ranges[int(byte_range.split("=")[1].split("-")[0])] = conn
+          if part != "-":
+              parts[int(part)] = conn
+      assert ranges[0] in narinfos, log
+      assert ranges[16 << 20] != ranges[32 << 20], log
+      assert parts[1] != parts[2], log
+      assert len(set(ranges.values())) == len(set(parts.values())) == 2, log
 
       # A failed multipart upload is aborted, once.
       broken_url = store_url(

@@ -76,8 +76,9 @@ protected:
 
         checkEnabled();
         auto request = makeRequest(info.url);
-        request.forceHttp11 = true;
         auto enqueue = [&](uint64_t offset) {
+            /* The first range runs alone and can multiplex with the narinfo requests. */
+            request.independentConnection = offset != 0;
             request.byteRange = {offset, std::min(rangeSize, info.fileSize - offset), info.fileSize};
             return fileTransfer->enqueueFileTransfer(request);
         };
