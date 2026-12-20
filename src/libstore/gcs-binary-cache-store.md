@@ -61,7 +61,9 @@ For example, with 32 MiB parts the default allows eight requests at once.
 To allow sixteen, set `transfer-concurrency=16` and `multipart-upload-buffer-limit=536870912`.
 Other memory used by Nix and simultaneous uploads is additional.
 
-Each parallel transfer uses separate HTTP/1.1 connections within the existing `http-connections` limit.
+Concurrent parts use separate connections within the existing `http-connections` limit.
+Nix can reuse the connection that fetched the narinfo for the first range.
+Subsequent ranges and upload parts reuse idle connections or open new ones using the configured HTTP version.
 Consider the extra requests and memory use if several store paths transfer at once.
 
 ### Examples

@@ -319,7 +319,7 @@ void S3CompatBinaryCacheStore::MultipartSink::uploadChunk(std::string chunk)
     url.query["partNumber"] = std::to_string(partNumber);
     url.query["uploadId"] = uploadId;
     req.uri = VerbatimURL(url);
-    req.forceHttp11 = concurrency > 1;
+    req.independentConnection = concurrency > 1;
     req.mimeType = "application/octet-stream";
     auto & part = pending.emplace_back(std::move(chunk));
     req.data = {part.payload};

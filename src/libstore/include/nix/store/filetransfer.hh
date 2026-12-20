@@ -295,8 +295,8 @@ struct FileTransferRequest
     ActivityId parentAct;
     bool decompress = true;
 
-    /** Request independent connections for simultaneous parts of one object. */
-    bool forceHttp11 = false;
+    /** Reuse an idle connection or open a new one for this part, without multiplexing. */
+    bool independentConnection = false;
 
     /** An exact range of the identity representation, for buffered GETs only. */
     struct ByteRange

@@ -27,9 +27,9 @@
 
 #include <curl/curl.h>
 
-#include <array>
 #include <algorithm>
 #include <array>
+#include <set>
 #include <cstring>
 #include <queue>
 #include <random>
@@ -164,6 +164,7 @@ namespace {
 
 using curlSList = std::unique_ptr<::curl_slist, decltype([](::curl_slist * list) { ::curl_slist_free_all(list); })>;
 using curlMulti = std::unique_ptr<::CURLM, decltype([](::CURLM * multi) { ::curl_multi_cleanup(multi); })>;
+using curlShare = std::unique_ptr<::CURLSH, decltype([](::CURLSH * share) { ::curl_share_cleanup(share); })>;
 
 struct curlMultiError final : CloneableError<curlMultiError, Error>
 {
@@ -191,7 +192,12 @@ struct curlFileTransfer : public FileTransfer
 
     const bool http3Supported = curlSupportsHttp3();
 
+    /* Both multi handles run on the same worker. They can reuse each other's
+       idle connections, but only ordinary transfers may multiplex. */
+    const size_t connectionLimit = settings.httpConnections.get();
+    curlShare connections;
     curlMulti curlm;
+    curlMulti parts;
 
     std::random_device rd;
     std::mt19937 mt19937;
@@ -264,9 +270,9 @@ struct curlFileTransfer : public FileTransfer
         bool done:1 = false;
 
         /**
-         * Whether the handle has been added to the multi object.
+         * Set while this attempt belongs to a multi handle.
          */
-        bool active:1 = false;
+        CURLM * activeMulti = nullptr;
 
         /**
          * Whether the request has been paused previously.
@@ -439,8 +445,8 @@ struct curlFileTransfer : public FileTransfer
         ~TransferItem()
         {
             if (req) {
-                if (active)
-                    curl_multi_remove_handle(fileTransfer.curlm.get(), req);
+                if (activeMulti)
+                    curl_multi_remove_handle(activeMulti, req);
                 curl_easy_cleanup(req);
             }
             if (!done && enqueued)
@@ -761,7 +767,7 @@ struct curlFileTransfer : public FileTransfer
             }
         }
 
-        void init()
+        void init(bool waitForMultiplex)
         {
             if (!req)
                 req = curl_easy_init();
@@ -846,11 +852,11 @@ struct curlFileTransfer : public FileTransfer
                  + (fileTransfer.settings.userAgentSuffix != "" ? " " + fileTransfer.settings.userAgentSuffix.get()
                                                                 : ""))
                     .c_str());
-            curl_easy_setopt(req, CURLOPT_PIPEWAIT, request.forceHttp11 ? 0L : 1L);
+            if (auto ec = curl_easy_setopt(req, CURLOPT_SHARE, fileTransfer.connections.get()))
+                throw nix::Error("cannot share curl connections: %s", curl_easy_strerror(ec));
+            curl_easy_setopt(req, CURLOPT_PIPEWAIT, waitForMultiplex ? 1L : 0L);
             /* Enable HTTP3 only on user config and linked libcurl have support, o.w. fall back. */
-            if (request.forceHttp11)
-                curl_easy_setopt(req, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-            else if (fileTransfer.settings.enableHttp3 && fileTransfer.http3Supported)
+            if (fileTransfer.settings.enableHttp3 && fileTransfer.http3Supported)
                 curl_easy_setopt(req, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_3);
             else if (fileTransfer.settings.enableHttp2)
                 curl_easy_setopt(req, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
@@ -1432,8 +1438,8 @@ struct curlFileTransfer : public FileTransfer
         : settings(settings)
         , mt19937(rd())
         , maxQueueSize([&]() -> std::size_t {
-            if (settings.httpConnections.get())
-                return settings.httpConnections.get() * 5;
+            if (connectionLimit)
+                return connectionLimit * 5;
             /* Zero means unlimited. See https://curl.se/libcurl/c/CURLMOPT_MAX_TOTAL_CONNECTIONS.html. */
             return std::numeric_limits<std::size_t>::max();
         }())
@@ -1441,10 +1447,20 @@ struct curlFileTransfer : public FileTransfer
         static std::once_flag globalInit;
         std::call_once(globalInit, curl_global_init, CURL_GLOBAL_ALL);
 
-        curlm = curlMulti(curl_multi_init());
+        connections.reset(curl_share_init());
+        curlm.reset(curl_multi_init());
+        parts.reset(curl_multi_init());
+        if (!connections || !curlm || !parts)
+            throw nix::Error("cannot allocate curl transfer handles");
+        if (auto ec = curl_share_setopt(connections.get(), CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT))
+            throw nix::Error("cannot share curl connections: %s", curl_share_strerror(ec));
 
-        curl_multi_setopt(curlm.get(), CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
-        curl_multi_setopt(curlm.get(), CURLMOPT_MAX_TOTAL_CONNECTIONS, settings.httpConnections.get());
+        for (auto multi : {curlm.get(), parts.get()}) {
+            if (auto ec = curl_multi_setopt(multi, CURLMOPT_MAX_TOTAL_CONNECTIONS, static_cast<long>(connectionLimit)))
+                throw curlMultiError(ec);
+        }
+        if (auto ec = curl_multi_setopt(parts.get(), CURLMOPT_MAX_CONCURRENT_STREAMS, 1L))
+            throw curlMultiError(ec);
 
         workerThread = std::thread([&]() { workerThreadEntry(); });
     }
@@ -1464,6 +1480,66 @@ struct curlFileTransfer : public FileTransfer
         state.work = true;
         if (auto ec = ::curl_multi_wakeup(curlm.get()))
             throw curlMultiError(ec);
+    }
+
+    using Items = std::map<CURL *, std::shared_ptr<TransferItem>>;
+
+    /* Curl queues transfers separately on each multi. A connection released
+       by one does not wake a transfer waiting on the other. Keep excess parts
+       here until a slot opens, counting multiplexed requests only once. */
+    size_t occupiedConnections(const Items & items)
+    {
+        std::set<curl_off_t> connectionsInUse;
+        size_t unassigned = 0;
+        for (auto & [req, _] : items) {
+            curl_off_t id = -1;
+            if (curl_easy_getinfo(req, CURLINFO_CONN_ID, &id) == CURLE_OK && id >= 0)
+                connectionsInUse.insert(id);
+            else
+                ++unassigned;
+        }
+        return connectionsInUse.size() + unassigned;
+    }
+
+    bool startTransfers(Items & items, std::vector<std::shared_ptr<TransferItem>> & ready, size_t & activeParts)
+    {
+        if (ready.empty() || (connectionLimit && activeParts >= connectionLimit))
+            return false;
+
+        /* Drive one batch before admitting work to the other multi, so that
+           both cannot claim the same free connection. */
+        CURLM * batch = nullptr;
+        std::set<std::string_view> started;
+        std::optional<size_t> occupied;
+        std::erase_if(ready, [&](auto & item) {
+            const bool part = item->request.independentConnection;
+            auto multi = part ? parts.get() : curlm.get();
+            if (batch && batch != multi)
+                return false;
+            if (part && connectionLimit) {
+                if (!occupied)
+                    occupied = occupiedConnections(items);
+                if (*occupied >= connectionLimit)
+                    return false;
+                ++*occupied;
+            }
+
+            batch = multi;
+            /* PIPEWAIT can wait for a handshake on the other multi, which
+               cannot wake us. Let the first request establish its own
+               connection if no multiplexable one is already available. */
+            const bool waitForMultiplex = !part && (!activeParts || !started.insert(item->destination).second);
+            debug("starting %s of '%s'", Uncolored(item->request.noun()), item->request.displayUri());
+            item->init(waitForMultiplex);
+            if (auto ec = curl_multi_add_handle(multi, item->req))
+                throw curlMultiError(ec);
+            item->activeMulti = multi;
+            items.emplace(item->req, item);
+            if (part)
+                ++activeParts;
+            return true;
+        });
+        return batch != nullptr;
     }
 
     void workerThreadMain()
@@ -1487,7 +1563,10 @@ struct curlFileTransfer : public FileTransfer
         }
 #endif
 
-        std::map<CURL *, std::shared_ptr<TransferItem>> items;
+        Items items;
+        std::vector<std::shared_ptr<TransferItem>> incoming;
+        std::vector<curl_waitfd> partFds;
+        size_t activeParts = 0;
 
         bool quit = false;
 
@@ -1496,22 +1575,26 @@ struct curlFileTransfer : public FileTransfer
         while (!quit) {
             checkInterrupt();
 
-            /* Let curl do its thing. */
-            int running;
-            CURLMcode mc = curl_multi_perform(curlm.get(), &running);
-            if (mc != CURLM_OK)
-                throw nix::Error("unexpected error from curl_multi_perform(): %s", curl_multi_strerror(mc));
+            for (auto multi : {curlm.get(), parts.get()}) {
+                if (multi == parts.get() && !activeParts)
+                    continue;
+                int running;
+                if (auto ec = curl_multi_perform(multi, &running))
+                    throw curlMultiError(ec);
 
-            /* Set the promises of any finished requests. */
-            CURLMsg * msg;
-            int left;
-            while ((msg = curl_multi_info_read(curlm.get(), &left))) {
-                if (msg->msg == CURLMSG_DONE) {
+                int left;
+                while (auto msg = curl_multi_info_read(multi, &left)) {
+                    if (msg->msg != CURLMSG_DONE)
+                        continue;
                     auto i = items.find(msg->easy_handle);
-                    assert(i != items.end());
+                    assert(i != items.end() && i->second->activeMulti == multi);
                     i->second->finish(msg->data.result);
-                    curl_multi_remove_handle(curlm.get(), i->second->req);
-                    i->second->active = false;
+                    curl_multi_remove_handle(multi, i->second->req);
+                    /* The last reference to the item can be released off the worker thread. */
+                    curl_easy_setopt(i->second->req, CURLOPT_SHARE, nullptr);
+                    i->second->activeMulti = nullptr;
+                    if (multi == parts.get())
+                        --activeParts;
                     items.erase(i);
                 }
             }
@@ -1537,7 +1620,6 @@ struct curlFileTransfer : public FileTransfer
 
             nextWakeup = std::chrono::steady_clock::time_point();
 
-            std::vector<std::shared_ptr<TransferItem>> incoming;
             std::vector<std::weak_ptr<Item>> unpause;
             bool haveWork;
 
@@ -1566,16 +1648,11 @@ struct curlFileTransfer : public FileTransfer
                 haveWork = std::exchange(state->work, false);
             }
 
-            for (auto & item : incoming) {
-                debug("starting %s of '%s'", Uncolored(item->request.noun()), item->request.displayUri());
-                item->init();
-                curl_multi_add_handle(curlm.get(), item->req);
-                item->active = true;
-                items[item->req] = item;
-            }
-
             if (quit)
                 break;
+
+            if (startTransfers(items, incoming, activeParts))
+                haveWork = true;
 
             /* NOTE: Unpausing may invoke callbacks to flush all buffers. */
             for (auto & item : unpause) {
@@ -1603,10 +1680,26 @@ struct curlFileTransfer : public FileTransfer
             if (haveWork)
                 sleepTimeMs = 0;
 
+            /* Poll both sets of sockets and the earlier of their timers.
+               The worker is always woken through the ordinary multi. */
+            unsigned int count = 0;
+            if (activeParts && sleepTimeMs) {
+                long timeout;
+                if (auto ec = curl_multi_timeout(parts.get(), &timeout))
+                    throw curlMultiError(ec);
+                if (timeout >= 0 && timeout < sleepTimeMs)
+                    sleepTimeMs = timeout;
+                if (auto ec = curl_multi_waitfds(parts.get(), nullptr, 0, &count))
+                    throw curlMultiError(ec);
+                partFds.resize(count);
+                if (count) {
+                    if (auto ec = curl_multi_waitfds(parts.get(), partFds.data(), count, &count))
+                        throw curlMultiError(ec);
+                }
+            }
             int numfds = 0;
-            mc = curl_multi_poll(curlm.get(), nullptr, 0, sleepTimeMs, &numfds);
-            if (mc != CURLM_OK)
-                throw curlMultiError(mc);
+            if (auto ec = curl_multi_poll(curlm.get(), partFds.data(), count, sleepTimeMs, &numfds))
+                throw curlMultiError(ec);
         }
 
         debug("download thread shutting down");
